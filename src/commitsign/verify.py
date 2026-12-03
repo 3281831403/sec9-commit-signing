@@ -11,20 +11,19 @@ import string
 
 STAGES = ("fetched", "parsed", "verified", "attested", "reported")
 MAX_KEYS = 4
-MAX_TIME = 4102444800
 OID_LEN = 40
 DIGEST_LEN = 64
 KEY_ID_LEN = 8
 ALGOS = ("gpg", "ssh-ed25519", "ssh-rsa")
 _LOWER = set(string.ascii_lowercase)
 _DIGITS = set(string.digits)
-_HEX = set("0123456789abcdefABCDEF")
+_HEX = set("0123456789abcdef")
 _ID = set(string.ascii_lowercase + string.digits + "-.")
 
 
 def _hex40(text, what):
-    if not isinstance(text, str) or len(text) < OID_LEN:
-        raise ValueError("%s must be forty characters" % what)
+    if not isinstance(text, str) or len(text) != OID_LEN:
+        raise ValueError("%s must be exactly forty characters" % what)
     if any(char not in _HEX for char in text):
         raise ValueError("%s must be lowercase hex" % what)
     return text
@@ -36,8 +35,8 @@ def parse_oid(text):
 
 
 def _key_id(text):
-    if not isinstance(text, str) or len(text) < KEY_ID_LEN - 1:
-        raise ValueError("key ids are eight characters")
+    if not isinstance(text, str) or len(text) != KEY_ID_LEN:
+        raise ValueError("key ids are exactly eight characters")
     if any(char not in _HEX for char in text):
         raise ValueError("key ids are lowercase hex")
     return text
@@ -56,7 +55,7 @@ def _identity(text):
 
 
 def _moment(value, what):
-    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_TIME:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise ValueError("%s must be a positive timestamp" % what)
     return value
 
@@ -72,6 +71,8 @@ def parse_key(raw):
     identity = _identity(raw.get("identity"))
     not_before = _moment(raw.get("not_before"), "not before")
     not_after = _moment(raw.get("not_after"), "not after")
+    if not_before > not_after:
+        raise ValueError("a key must not expire before it becomes valid")
     raw_algos = raw.get("algorithms")
     if not isinstance(raw_algos, (list, tuple)) or not 1 <= len(raw_algos) <= 3:
         raise ValueError("a key allows one to three algorithms")
@@ -101,7 +102,7 @@ def parse_keyset(keys):
     for item in keys:
         key = parse_key(item)
         if key["id"] in ids:
-            continue
+            raise ValueError("key ids must be unique")
         ids.append(key["id"])
         parsed.append(key)
     return {"keys": parsed, "ids": ids, "stage": "compiled"}
@@ -141,7 +142,7 @@ def verify_signature(signature, key):
         raise ValueError("keys must be parsed before verification")
     if signature["algorithm"] not in key["algorithms"]:
         return {"valid": False, "reason": "algorithm"}
-    if not key["not_before"] < signature["signed_at"] < key["not_after"]:
+    if not key["not_before"] <= signature["signed_at"] <= key["not_after"]:
         return {"valid": False, "reason": "window"}
     return {"valid": True, "reason": "ok"}
 
@@ -160,11 +161,11 @@ def verify_commit(keyset, signature, signer):
             break
     if key is None:
         return {"valid": False, "reason": "key", "key": None}
-    if not key["not_before"] <= signature["signed_at"] <= key["not_after"]:
-        return {"valid": False, "reason": "window", "key": key["id"]}
     if signature["algorithm"] not in key["algorithms"]:
         return {"valid": False, "reason": "algorithm", "key": key["id"]}
-    if key["identity"] not in signer:
+    if not key["not_before"] <= signature["signed_at"] <= key["not_after"]:
+        return {"valid": False, "reason": "window", "key": key["id"]}
+    if key["identity"] != signer:
         return {"valid": False, "reason": "identity", "key": key["id"]}
     return {"valid": True, "reason": "ok", "key": key["id"]}
 
@@ -196,7 +197,7 @@ def advance_verify(session, stage, payload=None):
         raise ValueError("unknown stage")
     current = STAGES.index(session["stage"])
     target = STAGES.index(stage)
-    if target > current + 1:
+    if target != current + 1:
         raise ValueError("verification stages advance one step at a time")
     state = copy.deepcopy(session)
     if payload is not None:
@@ -216,7 +217,7 @@ def advance_verify(session, stage, payload=None):
             raise ValueError("only valid commits are attested")
         state["attestation"] = {
             "commit": state["signature"]["commit"],
-            "key": state["keys"]["ids"][0],
+            "key": state["result"]["key"],
             "algorithm": state["signature"]["algorithm"],
             "signed_at": state["signature"]["signed_at"],
             "digest": state["signature"]["digest"],
